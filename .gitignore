@@ -1,0 +1,14 @@
+# Place and model files: the place lives on Roblox (Team Create), only code is in Git.
+*.rbxl
+*.rbxlx
+*.rbxl.lock
+*.rbxlx.lock
+*.rbxm
+*.rbxmx
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.idea/
