@@ -1,16 +1,30 @@
 -- SpellService: the server decides whether a spell may be readied or cast, and applies it.
--- Clients only say "I want spell X" and "I'm aiming at point P"; everything else is checked here.
+-- Clients only say "I want spell X", "I'm aiming at point P" and (in a beam struggle) "I clicked";
+-- everything else is checked and decided here.
 -- Visuals run on every client (StarterPlayerScripts.SpellEffects) via Remotes.SpellEffect.
 --
--- To add a spell: add it to SpellBook. If it needs a new Kind, add Effects.<Kind> below
--- (and its visuals in SpellEffects, keyed by the spell's Id).
+-- Sections: helpers, combat (crits, damage, kill feed), fire, ice and ropes, Hits (what each
+-- spell does to someone it hits), beam struggles, clashes, projectiles, Kinds (casting), remotes.
+-- To add a spell: add it to SpellBook. A new Kind needs a Kinds.<Kind> (and usually Hits.<Kind>)
+-- below, and its visuals in SpellEffects keyed by the spell's Id.
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 
 local Magic = ReplicatedStorage:WaitForChild("Magic")
 local SpellBook = require(Magic:WaitForChild("SpellBook"))
-local Remotes = Magic:WaitForChild("Remotes")
+-- The remote events are made here when the server starts (not stored in the place), so the
+-- Magic folder only holds code and can be synced to Git with Script Sync. All four are created
+-- before the folder is parented, so clients receive them together.
+local Remotes = Instance.new("Folder")
+Remotes.Name = "Remotes"
+for _, name in { "ReadySpell", "CastSpell", "SpellEffect", "StruggleInput" } do
+	local remote = Instance.new("RemoteEvent")
+	remote.Name = name
+	remote.Parent = Remotes
+end
+Remotes.Parent = Magic
+local Combat = SpellBook.Combat
 
 local fireFolder = Instance.new("Folder")
 fireFolder.Name = "SpellFires"
@@ -56,8 +70,8 @@ local function hasSpawnProtection(model: Model): boolean
 end
 
 -- Where spells come out of: the wand's Tip attachment.
-local function wandOrigin(character: Model, wand: Tool): Vector3?
-	local tip = wand:FindFirstChild("Tip", true)
+local function wandOrigin(character: Model, wand: Tool?): Vector3?
+	local tip = wand and wand:FindFirstChild("Tip", true)
 	if tip and tip:IsA("Attachment") then
 		return tip.WorldPosition
 	end
@@ -82,7 +96,8 @@ local function isImmobilized(character: Model?): boolean
 	return character ~= nil and (character:GetAttribute("ImmobilizedUntil") or 0) > time()
 end
 
--- Holds a character in place (frozen, bound) for `duration` seconds; hitting them again extends it.
+-- Holds a character in place (frozen, bound, in a struggle) for `duration` seconds;
+-- holding them again extends it.
 local function immobilize(victim: Model, duration: number)
 	local root = victim:FindFirstChild("HumanoidRootPart") :: BasePart?
 	if not root then
@@ -110,6 +125,16 @@ local function immobilize(victim: Model, duration: number)
 	end)
 end
 
+-- Lets a player go right away (used when a beam struggle ends).
+local function release(character: Model)
+	character:SetAttribute("ImmobilizedUntil", nil)
+	local root = character:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local owner = Players:GetPlayerFromCharacter(character)
+	if root and owner and not owner:GetAttribute("Channeling") then
+		root.Anchored = false
+	end
+end
+
 -- Removes `thing` once the victim is no longer immobilized, then calls onRelease.
 local function removeWhenReleased(victim: Model, thing: Instance, onRelease: (() -> ())?)
 	task.spawn(function()
@@ -125,13 +150,100 @@ local function removeWhenReleased(victim: Model, thing: Instance, onRelease: (()
 	end)
 end
 
+-- Distance from point p to the line segment a-b, and the closest point on it.
+local function distanceToSegment(p: Vector3, a: Vector3, b: Vector3): (number, Vector3)
+	local ab = b - a
+	local t = if ab:Dot(ab) > 0 then math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1) else 0
+	local closest = a + ab * t
+	return (p - closest).Magnitude, closest
+end
+
+-------------------------------------------------- Combat: criticals, damage, kill feed
+
+-- The head, or a hat/hair accessory attached to it.
+local function isHeadPart(part: Instance?): boolean
+	if not part or not part:IsA("BasePart") then
+		return false
+	end
+	if part.Name == "Head" then
+		return true
+	end
+	if part.Parent and part.Parent:IsA("Accessory") then
+		for _, joint in part:GetJoints() do
+			if joint:IsA("JointInstance") and ((joint.Part0 and joint.Part0.Name == "Head") or (joint.Part1 and joint.Part1.Name == "Head")) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function rollCrit(hitPart: Instance?, forceCrit: boolean?): boolean
+	return forceCrit == true or isHeadPart(hitPart) or math.random() < Combat.CritChance
+end
+
+local function nameOf(model: Model): string
+	local player = Players:GetPlayerFromCharacter(model)
+	if player then
+		return player.DisplayName
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	return if humanoid and humanoid.DisplayName ~= "" then humanoid.DisplayName else model.Name
+end
+
+-- Remembers who last hurt the victim and with what, for the kill feed.
+local function credit(attacker: Player?, victim: Model, spell)
+	victim:SetAttribute("LastAttacker", if attacker then attacker.DisplayName else nil)
+	victim:SetAttribute("LastAttackerSpell", spell.DisplayName)
+	victim:SetAttribute("LastHitAt", time())
+end
+
+local function announceIfKilled(victim: Model, humanoid: Humanoid)
+	if humanoid.Health > 0 or victim:GetAttribute("KillAnnounced") then
+		return
+	end
+	victim:SetAttribute("KillAnnounced", true)
+	local recent = time() - (victim:GetAttribute("LastHitAt") or -math.huge) < 15
+	local killer = if recent then victim:GetAttribute("LastAttacker") else nil
+	local spellName = if recent then victim:GetAttribute("LastAttackerSpell") else nil
+	Remotes.SpellEffect:FireAllClients("killfeed", killer, nameOf(victim), spellName)
+end
+
+-- Floating numbers for the attacker and the victim (style: "hit", "burn" or "bound").
+local function showDamage(attacker: Player?, victim: Model, amount: number, crit: boolean, style: string)
+	local head = victim:FindFirstChild("Head") or victim:FindFirstChild("HumanoidRootPart")
+	if not head or not head:IsA("BasePart") then
+		return
+	end
+	local position = head.Position + Vector3.new(0, 1.5, 0)
+	local victimPlayer = Players:GetPlayerFromCharacter(victim)
+	if attacker and attacker ~= victimPlayer then
+		Remotes.SpellEffect:FireClient(attacker, "damage", position, amount, crit, style, false)
+	end
+	if victimPlayer then
+		Remotes.SpellEffect:FireClient(victimPlayer, "damage", position, amount, crit, style, true)
+	end
+end
+
+-- All spell damage goes through here.
+local function dealDamage(attacker: Player?, victim: Model, humanoid: Humanoid, amount: number, spell, crit: boolean, style: string)
+	if humanoid.Health <= 0 or hasSpawnProtection(victim) then
+		return
+	end
+	local final = math.floor((if crit then amount * Combat.CritMultiplier else amount) + 0.5)
+	credit(attacker, victim, spell)
+	humanoid:TakeDamage(final)
+	showDamage(attacker, victim, final, crit, style)
+	announceIfKilled(victim, humanoid)
+end
+
 -------------------------------------------------- Fire (Incendio)
 
 -- Sets a character on fire, or keeps them burning longer if they already are.
--- Burning deals damage over time; getting into water (or being hit by water or ice) puts it out.
-local function ignite(victim: Model, spell)
+-- Burning deals damage over time; water (or ice) puts it out.
+local function ignite(victim: Model, spell, attacker: Player?)
 	local humanoid = victim:FindFirstChildOfClass("Humanoid")
-	if not humanoid or humanoid.Health <= 0 then
+	if not humanoid or humanoid.Health <= 0 or hasSpawnProtection(victim) then
 		return
 	end
 	local alreadyBurning = (victim:GetAttribute("BurningUntil") or 0) > time()
@@ -155,7 +267,7 @@ local function ignite(victim: Model, spell)
 			if humanoid:GetState() == Enum.HumanoidStateType.Swimming then
 				break -- jumped in water
 			end
-			humanoid:TakeDamage(spell.BurnDamagePerSecond * 0.5)
+			dealDamage(attacker, victim, humanoid, spell.BurnDamagePerSecond * 0.5, spell, false, "burn")
 			task.wait(0.5)
 		end
 		victim:SetAttribute("BurningUntil", nil)
@@ -171,7 +283,7 @@ local function extinguish(victim: Model)
 end
 
 -- A burning patch on the ground that sets alight anyone standing in it.
-local function makeFirePatch(position: Vector3, spell)
+local function makeFirePatch(position: Vector3, spell, attacker: Player?)
 	local patch = Instance.new("Part")
 	patch.Name = "FirePatch"
 	patch.Anchored = true
@@ -206,7 +318,7 @@ local function makeFirePatch(position: Vector3, spell)
 				local model = part:FindFirstAncestorOfClass("Model")
 				if model and not touched[model] and model:FindFirstChildOfClass("Humanoid") then
 					touched[model] = true
-					ignite(model, spell)
+					ignite(model, spell, attacker)
 				end
 			end
 			task.wait(0.5)
@@ -217,55 +329,6 @@ local function makeFirePatch(position: Vector3, spell)
 			patch:Destroy()
 		end)
 	end)
-end
-
--------------------------------------------------- Projectiles
-
-local nextProjectileId = 0
-
--- Flies a projectile from the wand towards `target`. The server moves it itself (so hits can't be
--- faked); clients just draw it. onHit(position, hit) runs on impact (hit is nil if it reached the
--- end of its range and explodeAtEnd is true).
-local function launchProjectile(character: Model, wand: Tool, spell, target: Vector3, onHit: (Vector3, RaycastResult?) -> (), explodeAtEnd: boolean?): boolean
-	local origin = wandOrigin(character, wand)
-	if not origin then
-		return false
-	end
-	local aim = target - origin
-	if aim.Magnitude < 0.5 then
-		return false
-	end
-	local direction = aim.Unit
-	nextProjectileId += 1
-	local id = nextProjectileId
-	Remotes.SpellEffect:FireAllClients(spell.Id, "launch", id, origin, direction * spell.Speed)
-
-	task.spawn(function()
-		local params = RaycastParams.new()
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.FilterDescendantsInstances = { character, fireFolder }
-		local position = origin
-		local travelled = 0
-		while travelled < spell.Range do
-			local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
-			local step = direction * math.min(spell.Speed * dt, spell.Range - travelled)
-			local hit = workspace:Spherecast(position, spell.Radius, step, params)
-			if hit then
-				Remotes.SpellEffect:FireAllClients(spell.Id, "impact", id, hit.Position)
-				onHit(hit.Position, hit)
-				return
-			end
-			position += step
-			travelled += step.Magnitude
-		end
-		if explodeAtEnd then
-			Remotes.SpellEffect:FireAllClients(spell.Id, "impact", id, position)
-			onHit(position, nil)
-		else
-			Remotes.SpellEffect:FireAllClients(spell.Id, "fizzle", id, position)
-		end
-	end)
-	return true
 end
 
 -------------------------------------------------- Ice and ropes
@@ -342,12 +405,422 @@ local function bindWithRopes(victim: Model, duration: number)
 	removeWhenReleased(victim, ropes)
 end
 
--------------------------------------------------- Spell kinds
--- One function per spell Kind. Each returns true if the spell went off (and so starts its cooldown).
-local Effects = {}
+-------------------------------------------------- Hits: what each spell does to someone it hits
+-- Used by projectile impacts, hitscan spells and beam-struggle wins (which pass forceCrit).
+-- info: { forceCrit, position, direction, origin }
+local Hits = {}
+
+function Hits.Fireball(attacker: Player?, spell, victim: Model, humanoid: Humanoid, hitPart: Instance?, info)
+	dealDamage(attacker, victim, humanoid, spell.ImpactDamage, spell, rollCrit(hitPart, info.forceCrit), "hit")
+	ignite(victim, spell, attacker)
+end
+
+function Hits.Freeze(attacker: Player?, spell, victim: Model, humanoid: Humanoid, hitPart: Instance?, info)
+	if hasSpawnProtection(victim) then
+		return
+	end
+	local crit = rollCrit(hitPart, info.forceCrit)
+	dealDamage(attacker, victim, humanoid, spell.Damage, spell, crit, "hit")
+	encaseInIce(victim, spell.FreezeTime * (if crit then Combat.CritDurationMultiplier else 1))
+end
+
+function Hits.Restrain(attacker: Player?, spell, victim: Model, humanoid: Humanoid, hitPart: Instance?, info)
+	if hasSpawnProtection(victim) then
+		return
+	end
+	local crit = rollCrit(hitPart, info.forceCrit)
+	credit(attacker, victim, spell)
+	bindWithRopes(victim, spell.RestrainTime * (if crit then Combat.CritDurationMultiplier else 1))
+	showDamage(attacker, victim, 0, crit, "bound")
+end
+
+function Hits.WaterJet(attacker: Player?, spell, victim: Model, humanoid: Humanoid, hitPart: Instance?, info)
+	extinguish(victim)
+	if hasSpawnProtection(victim) then
+		return
+	end
+	local crit = rollCrit(hitPart, info.forceCrit)
+	dealDamage(attacker, victim, humanoid, spell.Damage, spell, crit, "hit")
+	local direction = info.direction or Vector3.zero
+	local flat = Vector3.new(direction.X, 0, direction.Z)
+	local strength = if crit then 1.5 else 1
+	local push = if flat.Magnitude > 0.01 then flat.Unit * spell.Knockback * strength else Vector3.zero
+	knockback(victim, push + Vector3.new(0, spell.Lift * strength, 0))
+end
+
+-- Deletrius: instant death and a pile of dust. Also draws the lightning to the victim.
+function Hits.Kill(attacker: Player?, spell, victim: Model, humanoid: Humanoid, hitPart: Instance?, info)
+	if hasSpawnProtection(victim) then
+		Remotes.SpellEffect:FireAllClients(spell.Id, info.origin, info.position, nil, spell.DustTime)
+		return
+	end
+	Remotes.SpellEffect:FireAllClients(spell.Id, info.origin, info.position, victim, spell.DustTime)
+	credit(attacker, victim, spell)
+	-- Keep the body standing in one piece while it crumbles.
+	humanoid.BreakJointsOnDeath = false
+	local victimRoot = victim:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if victimRoot then
+		victimRoot.Anchored = true
+	end
+	humanoid.Health = 0
+	announceIfKilled(victim, humanoid)
+	-- Once the dust is gone, hide the body for everyone (including players who join later).
+	task.delay(spell.DustTime, function()
+		for _, descendant in victim:GetDescendants() do
+			if descendant:IsA("BasePart") or descendant:IsA("Decal") then
+				descendant.Transparency = 1
+			end
+		end
+	end)
+end
+
+-- Bombarda's blast: hurts and throws everyone nearby (the caster too). `critFor` always crits.
+local function blast(attacker: Player?, spell, center: Vector3, critFor: Model?)
+	local caught = {}
+	for _, part in workspace:GetPartBoundsInRadius(center, spell.BlastRadius) do
+		local model, humanoid = getLivingCharacter(part)
+		if model and not caught[model] then
+			caught[model] = humanoid
+		end
+	end
+	for model, humanoid in caught do
+		local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
+		local position = if root then root.Position else model:GetPivot().Position
+		local closeness = math.clamp(1 - (position - center).Magnitude / spell.BlastRadius, 0.2, 1)
+		local crit = rollCrit(nil, model == critFor)
+		dealDamage(attacker, model, humanoid, spell.BlastDamage * closeness, spell, crit, "hit")
+		if not hasSpawnProtection(model) then
+			local away = Vector3.new(position.X - center.X, 0, position.Z - center.Z)
+			local push = if away.Magnitude > 0.1 then away.Unit * spell.Knockback * closeness else Vector3.zero
+			knockback(model, push + Vector3.new(0, spell.Lift * closeness, 0))
+		end
+	end
+end
+
+-------------------------------------------------- Beam struggles
+-- Two players' spells meeting head-on lock into a struggle: both click as fast as they can to push
+-- the meeting point towards the other. Pushing it into their wand hits them with your spell (always
+-- a critical). If nobody wins in time, both are thrown back.
+local struggles = {}
+local nextStruggleId = 0
+local StruggleRules = Combat.Struggle
+
+local function canStruggle(playerA: Player?, playerB: Player?, directionA: Vector3, directionB: Vector3): boolean
+	if not playerA or not playerB or playerA == playerB then
+		return false
+	end
+	local characterA, characterB = playerA.Character, playerB.Character
+	if not characterA or not characterB then
+		return false
+	end
+	local rootA = characterA:FindFirstChild("HumanoidRootPart") :: BasePart?
+	local rootB = characterB:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not rootA or not rootB or not getEquippedWand(playerA) or not getEquippedWand(playerB) then
+		return false
+	end
+	for _, player in { playerA, playerB } do
+		if player:GetAttribute("StruggleId") or player:GetAttribute("Channeling") or isImmobilized(player.Character) then
+			return false
+		end
+	end
+	local between = rootB.Position - rootA.Position
+	if between.Magnitude > StruggleRules.MaxDistance or between.Magnitude < 1 then
+		return false
+	end
+	-- Head-on: each was aiming at the other.
+	return directionA:Dot(between.Unit) > StruggleRules.FacingDot and directionB:Dot(-between.Unit) > StruggleRules.FacingDot
+end
+
+local function struggleMeetingPoint(s): Vector3?
+	local tipA = wandOrigin(s.a.character, getEquippedWand(s.a.player))
+	local tipB = wandOrigin(s.b.character, getEquippedWand(s.b.player))
+	return if tipA and tipB then tipA:Lerp(tipB, s.p) else nil
+end
+
+local function endStruggle(s, winnerSide: string?, broken: boolean?)
+	if not struggles[s.id] then
+		return
+	end
+	struggles[s.id] = nil
+	local meeting = struggleMeetingPoint(s)
+	for _, side in { s.a, s.b } do
+		side.player:SetAttribute("StruggleId", nil)
+		release(side.character)
+	end
+	Remotes.SpellEffect:FireAllClients("struggle", "end", s.id, winnerSide)
+	if broken then
+		return -- someone died, left or put their wand away
+	end
+
+	if winnerSide then
+		local winner = s[winnerSide]
+		local loser = if winnerSide == "a" then s.b else s.a
+		local humanoid = loser.character:FindFirstChildOfClass("Humanoid")
+		local root = loser.character:FindFirstChild("HumanoidRootPart") :: BasePart?
+		if not humanoid or humanoid.Health <= 0 or not root then
+			return
+		end
+		local spell = winner.spell
+		local origin = wandOrigin(winner.character, getEquippedWand(winner.player)) or root.Position
+		if spell.Kind == "Explosion" then
+			Remotes.SpellEffect:FireAllClients(spell.Id, "blast", root.Position)
+			blast(winner.player, spell, root.Position, loser.character)
+		else
+			local hit = Hits[spell.Kind]
+			if hit then
+				local direction = root.Position - origin
+				hit(winner.player, spell, loser.character, humanoid, loser.character:FindFirstChild("Head") or root, {
+					forceCrit = true,
+					position = root.Position,
+					origin = origin,
+					direction = if direction.Magnitude > 0 then direction.Unit else Vector3.zero,
+				})
+			end
+		end
+	elseif meeting then
+		-- A draw: both thrown back.
+		Remotes.SpellEffect:FireAllClients("clash", meeting, s.a.spell.Color, s.b.spell.Color)
+		for _, side in { s.a, s.b } do
+			local other = if side == s.a then s.b else s.a
+			local humanoid = side.character:FindFirstChildOfClass("Humanoid")
+			local root = side.character:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if humanoid and root then
+				dealDamage(other.player, side.character, humanoid, StruggleRules.DrawDamage, other.spell, false, "hit")
+				local away = Vector3.new(root.Position.X - meeting.X, 0, root.Position.Z - meeting.Z)
+				local push = if away.Magnitude > 0.1 then away.Unit * StruggleRules.DrawKnockback else Vector3.zero
+				knockback(side.character, push + Vector3.new(0, 25, 0))
+			end
+		end
+	end
+end
+
+local function startStruggle(playerA: Player, spellA, playerB: Player, spellB, point: Vector3)
+	local characterA, characterB = playerA.Character :: Model, playerB.Character :: Model
+	local rootA = characterA:FindFirstChild("HumanoidRootPart") :: BasePart
+	local rootB = characterB:FindFirstChild("HumanoidRootPart") :: BasePart
+	-- Face each other and hold still.
+	characterA:PivotTo(CFrame.lookAt(rootA.Position, Vector3.new(rootB.Position.X, rootA.Position.Y, rootB.Position.Z)))
+	characterB:PivotTo(CFrame.lookAt(rootB.Position, Vector3.new(rootA.Position.X, rootB.Position.Y, rootA.Position.Z)))
+	immobilize(characterA, StruggleRules.MaxTime + 2)
+	immobilize(characterB, StruggleRules.MaxTime + 2)
+
+	local line = rootB.Position - rootA.Position
+	nextStruggleId += 1
+	local s = {
+		id = nextStruggleId,
+		-- Meeting point along the beam: 0 = at A's wand, 1 = at B's wand.
+		p = math.clamp((point - rootA.Position):Dot(line) / line:Dot(line), 0.3, 0.7),
+		a = { player = playerA, character = characterA, spell = spellA, clicks = 0 },
+		b = { player = playerB, character = characterB, spell = spellB, clicks = 0 },
+	}
+	struggles[s.id] = s
+	playerA:SetAttribute("StruggleId", s.id)
+	playerB:SetAttribute("StruggleId", s.id)
+	Remotes.SpellEffect:FireAllClients("struggle", "start", s.id, characterA, characterB, spellA.Id, spellB.Id, s.p)
+
+	task.spawn(function()
+		local began = time()
+		while struggles[s.id] do
+			task.wait(StruggleRules.Tick)
+			if not struggles[s.id] then
+				return
+			end
+			for _, side in { s.a, s.b } do
+				local humanoid = side.character:FindFirstChildOfClass("Humanoid")
+				if not side.player.Parent or not side.character.Parent or not humanoid or humanoid.Health <= 0 or not getEquippedWand(side.player) then
+					endStruggle(s, nil, true)
+					return
+				end
+			end
+			local cap = StruggleRules.MaxClicksPerTick
+			local push = math.min(s.a.clicks, cap) - math.min(s.b.clicks, cap)
+			s.a.clicks, s.b.clicks = 0, 0
+			s.p = math.clamp(s.p + push * StruggleRules.PushPerClick + (math.random() - 0.5) * 0.01, 0, 1)
+			Remotes.SpellEffect:FireAllClients("struggle", "update", s.id, s.p)
+			if s.p >= StruggleRules.WinAt then
+				endStruggle(s, "a") -- pushed into B's wand
+				return
+			elseif s.p <= 1 - StruggleRules.WinAt then
+				endStruggle(s, "b")
+				return
+			elseif time() - began > StruggleRules.MaxTime then
+				endStruggle(s, nil)
+				return
+			end
+		end
+	end)
+end
+
+-------------------------------------------------- Projectiles and clashes
+
+local activeProjectiles = {} -- [id] = record
+local nextProjectileId = 0
+
+-- Closest the two moving points get during one step (a0->a1 and b0->b1), and where.
+local function closestApproach(a0: Vector3, a1: Vector3, b0: Vector3, b1: Vector3): (number, Vector3)
+	local p = a0 - b0
+	local v = (a1 - a0) - (b1 - b0)
+	local vv = v:Dot(v)
+	local t = if vv > 1e-6 then math.clamp(-p:Dot(v) / vv, 0, 1) else 0
+	local a = a0 + (a1 - a0) * t
+	local b = b0 + (b1 - b0) * t
+	return (a - b).Magnitude, (a + b) / 2
+end
+
+local function endProjectile(record, action: string, position: Vector3)
+	record.done = true
+	activeProjectiles[record.id] = nil
+	Remotes.SpellEffect:FireAllClients(record.spell.Id, action, record.id, position)
+end
+
+-- Two spells met at `point`. Each side: { player, spell, direction, record (projectile or nil) }.
+local function resolveClash(sideA, sideB, point: Vector3)
+	local struggle = canStruggle(sideA.player, sideB.player, sideA.direction, sideB.direction)
+	for _, side in { sideA, sideB } do
+		if side.record and not side.record.done then
+			local explodes = not struggle and side.spell.Kind == "Explosion"
+			endProjectile(side.record, if explodes then "impact" else "fizzle", point)
+		end
+	end
+	if struggle then
+		startStruggle(sideA.player, sideA.spell, sideB.player, sideB.spell, point)
+		return
+	end
+	Remotes.SpellEffect:FireAllClients("clash", point, sideA.spell.Color, sideB.spell.Color)
+	for _, side in { sideA, sideB } do
+		if side.spell.Kind == "Explosion" then
+			blast(side.player, side.spell, point, nil)
+		end
+	end
+end
+
+-- Another caster's projectile that this one meets during its step from -> to.
+local function findProjectileClash(record, from: Vector3, to: Vector3)
+	for _, other in activeProjectiles do
+		if other ~= record and not other.done and other.character ~= record.character then
+			local distance, point = closestApproach(from, to, other.previous, other.position)
+			if distance <= record.spell.Radius + other.spell.Radius + Combat.ClashMargin then
+				return other, point
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- Another caster's projectile that an instant spell (origin -> endPoint) passes through first.
+local function findHitscanClash(character: Model, origin: Vector3, endPoint: Vector3)
+	local best, bestPoint, bestDistance = nil, nil, math.huge
+	for _, other in activeProjectiles do
+		if not other.done and other.character ~= character then
+			local distance, closest = distanceToSegment(other.position, origin, endPoint)
+			local along = (closest - origin).Magnitude
+			if distance <= other.spell.Radius + Combat.ClashMargin and along < bestDistance then
+				best, bestPoint, bestDistance = other, closest, along
+			end
+		end
+	end
+	return best, bestPoint
+end
+
+-- What a projectile does when it lands (hit is nil if it reached the end of its range).
+local function projectileImpact(record, position: Vector3, hit: RaycastResult?)
+	local spell = record.spell
+	if spell.Kind == "Explosion" then
+		blast(record.player, spell, position, nil)
+		return
+	end
+	if not hit then
+		return
+	end
+	local victim, humanoid = getLivingCharacter(hit.Instance)
+	if victim and humanoid then
+		local onHit = Hits[spell.Kind]
+		if onHit then
+			onHit(record.player, spell, victim, humanoid, hit.Instance, { position = position, direction = record.direction })
+		end
+	elseif spell.Kind == "Fireball" and hit.Normal.Y > 0.6 and hit.Material ~= Enum.Material.Water then
+		makeFirePatch(position, spell, record.player) -- floors, not walls or water
+	elseif spell.Kind == "Freeze" and hit.Material == Enum.Material.Water then
+		freezeWater(position, spell)
+	end
+end
+
+-- Flies a projectile from the wand towards `target`. The server moves it itself (so hits can't be
+-- faked) and checks it against other casters' spells for clashes; clients just draw it.
+local function launchProjectile(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
+	local origin = wandOrigin(character, wand)
+	if not origin then
+		return false
+	end
+	local aim = target - origin
+	if aim.Magnitude < 0.5 then
+		return false
+	end
+	local direction = aim.Unit
+	nextProjectileId += 1
+	local record = {
+		id = nextProjectileId,
+		player = player,
+		character = character,
+		spell = spell,
+		direction = direction,
+		position = origin,
+		previous = origin,
+		done = false,
+	}
+	activeProjectiles[record.id] = record
+	Remotes.SpellEffect:FireAllClients(spell.Id, "launch", record.id, origin, direction * spell.Speed)
+
+	task.spawn(function()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		params.FilterDescendantsInstances = { character, fireFolder }
+		local travelled = 0
+		while travelled < spell.Range do
+			local dt = math.min(RunService.Heartbeat:Wait(), 0.1)
+			if record.done then
+				return -- clashed with another spell
+			end
+			local from = record.position
+			local step = direction * math.min(spell.Speed * dt, spell.Range - travelled)
+			local other, point = findProjectileClash(record, from, from + step)
+			if other then
+				resolveClash(
+					{ player = player, spell = spell, direction = direction, record = record },
+					{ player = other.player, spell = other.spell, direction = other.direction, record = other },
+					point
+				)
+				return
+			end
+			local hit = workspace:Spherecast(from, spell.Radius, step, params)
+			if hit then
+				endProjectile(record, "impact", hit.Position)
+				projectileImpact(record, hit.Position, hit)
+				return
+			end
+			record.previous = from
+			record.position = from + step
+			travelled += step.Magnitude
+		end
+		if record.done then
+			return
+		end
+		if spell.Kind == "Explosion" then
+			endProjectile(record, "impact", record.position) -- Bombarda goes off at the end of its range
+			projectileImpact(record, record.position, nil)
+		else
+			endProjectile(record, "fizzle", record.position)
+		end
+	end)
+	return true
+end
+
+-------------------------------------------------- Kinds: casting each kind of spell
+-- Each returns true if the spell went off (and so starts its cooldown).
+local Kinds = {}
 
 -- Appa: the body comes apart and is rebuilt at the target (the visuals do the coming apart).
-function Effects.Teleport(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
+function Kinds.Teleport(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
 	local root = character:FindFirstChild("HumanoidRootPart") :: BasePart?
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if not root or not humanoid then
@@ -411,8 +884,8 @@ function Effects.Teleport(player: Player, character: Model, wand: Tool, spell, t
 	return true
 end
 
--- Deletrius: instant lightning; whoever it hits dies and crumbles to dust.
-function Effects.Kill(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
+-- Deletrius: instant lightning. Can meet an incoming spell (clash or struggle) on the way.
+function Kinds.Kill(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
 	local origin = wandOrigin(character, wand)
 	if not origin then
 		return false
@@ -422,103 +895,43 @@ function Effects.Kill(player: Player, character: Model, wand: Tool, spell, targe
 		return false
 	end
 	local direction = aim.Unit * spell.Range
-
 	local params = RaycastParams.new()
 	params.FilterType = Enum.RaycastFilterType.Exclude
 	params.FilterDescendantsInstances = { character }
 	local hit = workspace:Spherecast(origin, spell.HitRadius, direction, params)
 	local endPoint = if hit then hit.Position else origin + direction
 
-	local victim: Model? = nil
-	if hit then
-		local model = getLivingCharacter(hit.Instance)
-		if model and not hasSpawnProtection(model) then
-			victim = model
-		end
+	local other, point = findHitscanClash(character, origin, endPoint)
+	if other and point then
+		Remotes.SpellEffect:FireAllClients(spell.Id, origin, point, nil, spell.DustTime)
+		resolveClash(
+			{ player = player, spell = spell, direction = aim.Unit },
+			{ player = other.player, spell = other.spell, direction = other.direction, record = other },
+			point
+		)
+		return true
 	end
 
-	Remotes.SpellEffect:FireAllClients(spell.Id, origin, endPoint, victim, spell.DustTime)
-
-	if victim then
-		local humanoid = victim:FindFirstChildOfClass("Humanoid") :: Humanoid
-		-- Keep the body standing in one piece while it crumbles.
-		humanoid.BreakJointsOnDeath = false
-		local victimRoot = victim:FindFirstChild("HumanoidRootPart") :: BasePart?
-		if victimRoot then
-			victimRoot.Anchored = true
-		end
-		humanoid.Health = 0
-		-- Once the dust is gone, hide the body for everyone (including players who join later).
-		task.delay(spell.DustTime, function()
-			for _, descendant in victim:GetDescendants() do
-				if descendant:IsA("BasePart") or descendant:IsA("Decal") then
-					descendant.Transparency = 1
-				end
-			end
-		end)
+	local victim, humanoid = nil, nil
+	if hit then
+		victim, humanoid = getLivingCharacter(hit.Instance)
+	end
+	if victim and humanoid then
+		Hits.Kill(player, spell, victim, humanoid, hit and hit.Instance, { origin = origin, position = endPoint })
+	else
+		Remotes.SpellEffect:FireAllClients(spell.Id, origin, endPoint, nil, spell.DustTime)
 	end
 	return true
 end
 
--- Incendio: a fireball. Sets people on fire; leaves burning patches on the ground.
-function Effects.Fireball(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
-	return launchProjectile(character, wand, spell, target, function(position, hit)
-		if not hit then
-			return
-		end
-		local victim, humanoid = getLivingCharacter(hit.Instance)
-		if victim and humanoid then
-			humanoid:TakeDamage(spell.ImpactDamage) -- respects spawn force fields
-			if not hasSpawnProtection(victim) then
-				ignite(victim, spell)
-			end
-		elseif hit.Normal.Y > 0.6 and hit.Material ~= Enum.Material.Water then -- floors, not walls or water
-			makeFirePatch(position, spell)
-		end
-	end)
-end
-
--- Glacius: an ice shard. Freezes people in ice; freezes water into a walkable sheet.
-function Effects.Freeze(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
-	return launchProjectile(character, wand, spell, target, function(position, hit)
-		if not hit then
-			return
-		end
-		local victim, humanoid = getLivingCharacter(hit.Instance)
-		if victim and humanoid then
-			if hasSpawnProtection(victim) then
-				return
-			end
-			humanoid:TakeDamage(spell.Damage)
-			encaseInIce(victim, spell.FreezeTime)
-		elseif hit.Material == Enum.Material.Water then
-			freezeWater(position, spell)
-		end
-	end)
-end
-
--- Incarcerous: flying ropes. Whoever they hit can't move or cast for a while.
-function Effects.Restrain(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
-	return launchProjectile(character, wand, spell, target, function(position, hit)
-		if not hit then
-			return
-		end
-		local victim = getLivingCharacter(hit.Instance)
-		if victim and not hasSpawnProtection(victim) then
-			bindWithRopes(victim, spell.RestrainTime)
-		end
-	end)
-end
-
--- Distance from point p to the line segment a-b.
-local function distanceToSegment(p: Vector3, a: Vector3, b: Vector3): number
-	local ab = b - a
-	local t = if ab.Magnitude > 0 then math.clamp((p - a):Dot(ab) / ab:Dot(ab), 0, 1) else 0
-	return (p - (a + ab * t)).Magnitude
-end
+-- Incendio, Glacius, Incarcerous and Bombarda all fly as projectiles.
+Kinds.Fireball = launchProjectile
+Kinds.Freeze = launchProjectile
+Kinds.Restrain = launchProjectile
+Kinds.Explosion = launchProjectile
 
 -- Aguamenti: a jet of water. Pushes back whoever it hits and puts out fires along the way.
-function Effects.WaterJet(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
+function Kinds.WaterJet(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
 	local origin = wandOrigin(character, wand)
 	if not origin then
 		return false
@@ -535,8 +948,18 @@ function Effects.WaterJet(player: Player, character: Model, wand: Tool, spell, t
 	local hit = workspace:Spherecast(origin, spell.JetRadius, direction, params)
 	local endPoint = if hit then hit.Position else origin + direction
 
-	Remotes.SpellEffect:FireAllClients(spell.Id, character, origin, endPoint, spell.JetTime)
+	local other, point = findHitscanClash(character, origin, endPoint)
+	if other and point then
+		Remotes.SpellEffect:FireAllClients(spell.Id, character, origin, point, spell.JetTime)
+		resolveClash(
+			{ player = player, spell = spell, direction = aim.Unit },
+			{ player = other.player, spell = other.spell, direction = other.direction, record = other },
+			point
+		)
+		return true
+	end
 
+	Remotes.SpellEffect:FireAllClients(spell.Id, character, origin, endPoint, spell.JetTime)
 	for _, patch in fireFolder:GetChildren() do
 		if patch:IsA("BasePart") and distanceToSegment(patch.Position, origin, endPoint) < patch.Size.X / 2 + 2 then
 			patch:SetAttribute("Extinguished", true)
@@ -545,41 +968,10 @@ function Effects.WaterJet(player: Player, character: Model, wand: Tool, spell, t
 	if hit then
 		local victim, humanoid = getLivingCharacter(hit.Instance)
 		if victim and humanoid then
-			extinguish(victim)
-			if not hasSpawnProtection(victim) then
-				humanoid:TakeDamage(spell.Damage)
-				local flat = Vector3.new(direction.X, 0, direction.Z)
-				local push = if flat.Magnitude > 0.01 then flat.Unit * spell.Knockback else Vector3.zero
-				knockback(victim, push + Vector3.new(0, spell.Lift, 0))
-			end
+			Hits.WaterJet(player, spell, victim, humanoid, hit.Instance, { position = endPoint, direction = aim.Unit })
 		end
 	end
 	return true
-end
-
--- Bombarda: explodes where it lands (or at the end of its range). Hurts and throws everyone nearby,
--- the caster included.
-function Effects.Explosion(player: Player, character: Model, wand: Tool, spell, target: Vector3): boolean
-	return launchProjectile(character, wand, spell, target, function(center, hit)
-		local caught = {}
-		for _, part in workspace:GetPartBoundsInRadius(center, spell.BlastRadius) do
-			local model, humanoid = getLivingCharacter(part)
-			if model and not caught[model] then
-				caught[model] = humanoid
-			end
-		end
-		for model, humanoid in caught do
-			local root = model:FindFirstChild("HumanoidRootPart") :: BasePart?
-			local position = if root then root.Position else model:GetPivot().Position
-			local closeness = math.clamp(1 - (position - center).Magnitude / spell.BlastRadius, 0.2, 1)
-			humanoid:TakeDamage(spell.BlastDamage * closeness) -- respects spawn force fields
-			if not hasSpawnProtection(model) then
-				local away = Vector3.new(position.X - center.X, 0, position.Z - center.Z)
-				local push = if away.Magnitude > 0.1 then away.Unit * spell.Knockback * closeness else Vector3.zero
-				knockback(model, push + Vector3.new(0, spell.Lift * closeness, 0))
-			end
-		end
-	end, true)
 end
 
 -------------------------------------------------- Remotes
@@ -599,8 +991,8 @@ Remotes.CastSpell.OnServerEvent:Connect(function(player: Player, target: unknown
 	if typeof(target) ~= "Vector3" or not (target.Magnitude < 1e5) then
 		return
 	end
-	if player:GetAttribute("Channeling") or isImmobilized(player.Character) then
-		return -- mid-teleport, frozen or bound
+	if player:GetAttribute("Channeling") or player:GetAttribute("StruggleId") or isImmobilized(player.Character) then
+		return -- mid-teleport, in a struggle, frozen or bound
 	end
 	local wand = getEquippedWand(player)
 	if not wand then
@@ -616,13 +1008,26 @@ Remotes.CastSpell.OnServerEvent:Connect(function(player: Player, target: unknown
 	if now < readyAt then
 		return
 	end
-	local effect = Effects[spell.Kind]
-	if not effect then
-		warn("SpellService: no effect for spell kind", spell.Kind)
+	local cast = Kinds[spell.Kind]
+	if not cast then
+		warn("SpellService: no Kind for", spell.Kind)
 		return
 	end
-	if effect(player, player.Character, wand, spell, target) then
+	if cast(player, player.Character, wand, spell, target) then
 		player:SetAttribute(cooldownAttribute(spellId), now + spell.Cooldown)
+	end
+end)
+
+-- Beam struggle clicks. Counted per tick and capped there, so spamming the remote doesn't help.
+Remotes.StruggleInput.OnServerEvent:Connect(function(player: Player)
+	local s = struggles[player:GetAttribute("StruggleId")]
+	if not s then
+		return
+	end
+	if s.a.player == player then
+		s.a.clicks += 1
+	elseif s.b.player == player then
+		s.b.clicks += 1
 	end
 end)
 
@@ -632,3 +1037,4 @@ Players.PlayerAdded:Connect(function(player)
 		player:SetAttribute("Channeling", nil)
 	end)
 end)
+
